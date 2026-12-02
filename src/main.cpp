@@ -52,9 +52,23 @@ int main(int argc, char **argv) {
 
   // Uncomment the code below to pass the first stage
   
-  accept(server_fd, (struct sockaddr *) &client_addr, (socklen_t *) &client_addr_len);
+  int client_fd = accept(server_fd, (struct sockaddr *) &client_addr, (socklen_t *) &client_addr_len);
   std::cout << "Client connected\n";
   
+  std::string buffer(256, '\0');
+  ssize_t n = read(client_fd, buffer.data(), 255);
+  if (n < 0) {
+    std::cerr << "ERROR reading from socket\n";
+    return 1;
+  }
+
+  n = write(client_fd, "+PONG\r\n", 7);
+  if (n < 0) {
+    std::cerr << "ERROR writing to socket\n";
+    return 1;
+  }
+  
+  close(client_fd);
   close(server_fd);
 
   return 0;
