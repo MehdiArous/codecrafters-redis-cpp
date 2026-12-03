@@ -7,6 +7,18 @@
 #include <sys/socket.h>
 #include <arpa/inet.h>
 #include <netdb.h>
+#include <fcntl.h>
+#include <sys/epoll.h>
+
+constexpr int MAX_EVENTS = 64;
+
+static int set_nonblock(int fd) {
+  int flags = fcntl(fd, F_GETFL, 0);
+  if (flags == -1) {
+    return -1;
+  }
+  return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
 
 int main(int argc, char **argv) {
   // Flush after every std::cout / std::cerr
@@ -42,30 +54,82 @@ int main(int argc, char **argv) {
     std::cerr << "listen failed\n";
     return 1;
   }
-  
-  struct sockaddr_in client_addr;
-  int client_addr_len = sizeof(client_addr);
-  std::cout << "Waiting for a client to connect...\n";
 
-  // You can use print statements as follows for debugging, they'll be visible when running tests.
-  std::cout << "Logs from your program will appear here!\n";
+  if (set_nonblock(server_fd) < 0) {
+    std::cerr << "set_nonblock(server_fd) failed\n";
+    return 1;
+  }
 
-  // Uncomment the code below to pass the first stage
-  
-  int client_fd = accept(server_fd, (struct sockaddr *) &client_addr, (socklen_t *) &client_addr_len);
-  std::cout << "Client connected\n";
-  
-  char buffer[1024];
-  while (true) {
-    int bytes_received = recv(client_fd, buffer, sizeof(buffer), 0);
-    if (bytes_received <= 0) {
-      break;
-    }
-    const char *response = "+PONG\r\n";
-    send(client_fd, response, strlen(response), 0);
+  int epfd = epoll_create1(0);
+
+  struct epoll_event server_event;
+  server_event.events = EPOLLIN;
+  server_event.data.fd = server_fd;
+
+  if (epoll_ctl(epfd, EPOLL_CTL_ADD, server_fd, &server_event) < 0) {
+    std::cerr << "epoll_ctl() failed " << errno << "\n";
+    return 1;
   }
   
-  close(client_fd);
+  struct epoll_event events[MAX_EVENTS];
+
+  while (true) {
+
+    int nfds = epoll_wait(epfd, events, MAX_EVENTS, -1);
+    if (nfds < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+
+    for (int i=0; i<nfds; i++) {
+
+      int fd = events[i].data.fd;
+      if (fd == server_fd) {
+
+        while (true) {
+          
+          struct sockaddr_in client_addr;
+          int client_addr_len = sizeof(client_addr);
+           
+          int client_fd = accept(server_fd,
+                                 (struct sockaddr *) &client_addr,
+                                 (socklen_t *) &client_addr_len);
+          
+          if (client_fd < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            if (errno == EINTR) continue;
+            break;
+          }
+
+          if (set_nonblock(client_fd) < 0) {
+            close(client_fd);
+            continue;
+          }
+
+          struct epoll_event client_event{};
+          client_event.events = EPOLLIN;
+          client_event.data.fd = client_fd;
+          
+          if (epoll_ctl(epfd, EPOLL_CTL_ADD, client_fd, &client_event) < 0) {
+            close(client_fd);
+          }
+        }
+      } else if (events[i].events & EPOLLIN) {
+        char buffer[1024];
+        ssize_t bytes_received = recv(fd, buffer, sizeof(buffer), 0);
+        if (bytes_received == 0) {
+          close(fd);
+        } else if (bytes_received < 0) {
+          if (errno != EAGAIN && errno != EWOULDBLOCK) close(fd);
+        } else {
+          const char* response = "+PONG\r\n";
+          send(fd, response, strlen(response), 0);
+        }
+      }
+    }
+  }
+  
+  close(epfd);
   close(server_fd);
 
   return 0;
